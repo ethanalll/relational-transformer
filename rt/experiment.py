@@ -24,14 +24,14 @@ from .experiment_data import (
     read_json,
     write_json,
 )
-from .model import RelationalTransformer
+from .model import VARIANTS, RelationalTransformer
 
 DIMS = {"num_blocks": 12, "d_model": 256, "d_text": 384, "num_heads": 8, "d_ff": 1024}
 
 
-def build_model(device):
+def build_model(device, variant="none"):
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    return RelationalTransformer(**DIMS).to(device=device, dtype=dtype)
+    return RelationalTransformer(**DIMS, variant=variant).to(device=device, dtype=dtype)
 
 
 def load_weights(model, state):
@@ -169,7 +169,7 @@ def train(args, root, out, device, rank, world_size):
         rank=rank,
         world_size=world_size,
     )
-    model = build_model(device)
+    model = build_model(device, args.variant)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=5e-4, weight_decay=0.1, fused=device.type == "cuda"
     )
@@ -205,7 +205,7 @@ def train(args, root, out, device, rank, world_size):
         revision=subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
-        model=DIMS,
+        model=DIMS if args.variant == "none" else dict(DIMS, variant=args.variant),
         peak_lr=5e-4,
         weight_decay=0.1,
         warmup_fraction=0.2,
@@ -238,7 +238,7 @@ def train(args, root, out, device, rank, world_size):
             out.mkdir(parents=True, exist_ok=False)
         write_json(out / "config.json", {**config, "last_launch": layout})
         print(
-            f"Training on {world_size} {device.type.upper()} worker(s), global batch {args.batch}, "
+            f"Training variant={args.variant} on {world_size} {device.type.upper()} worker(s), global batch {args.batch}, "
             f"batch per worker {layout['batch_per_worker']}",
             flush=True,
         )
@@ -470,7 +470,13 @@ def evaluate(args, root, out, device):
     else:
         checkpoint = args.checkpoint or out / "model.pt"
         eval_path = out / f"eval-{evaluation_name(args.eval)}.json"
-    model = build_model(device).eval()
+    for path in (out / "config.json", eval_path):
+        if path.exists():
+            record = read_json(path)
+            variant = record.get("model", {}).get("variant", "none")
+            if variant != args.variant:
+                raise ValueError(f"{path} uses variant {variant}, requested {args.variant}")
+    model = build_model(device, args.variant).eval()
     load_weights(model, torch.load(checkpoint, weights_only=True, map_location="cpu"))
     records = []
     for split in splits:
@@ -493,6 +499,7 @@ def evaluate(args, root, out, device):
     write_json(
         eval_path,
         {
+            "model": dict(DIMS, variant=args.variant),
             "checkpoint": str(checkpoint),
             "checkpoint_sha256": digest(checkpoint),
             **({"step": args.step} if args.step is not None else {}),
@@ -530,6 +537,8 @@ def summarize(root, args):
     protocols = set()
     for path in paths:
         result = read_json(path)
+        if result.get("model", {}).get("variant", "none") != args.variant:
+            raise ValueError(f"Variant mismatch in {path}")
         if (
             args.eval != "synthetic"
             and result.get("forecast_protocol") != FORECAST_PROTOCOL
@@ -605,6 +614,8 @@ def main():
     parser.add_argument(
         "--data-root", type=Path, default=default_data_root()
     )
+    parser.add_argument("--variant", choices=VARIANTS, default="none",
+                        help="Masked RT positional encoding (default: none)")
     parser.add_argument("--corpus", default="global-quantile")
     parser.add_argument("--holdout", default="holdout-val")
     parser.add_argument("--corpora", default="")
@@ -654,15 +665,16 @@ def main():
     if device.type == "cpu":
         torch.set_num_threads(2)
     if args.command == "check-model":
-        model = build_model(device)
-        assert sum(p.numel() for p in model.parameters()) == 19_189_635
+        model = build_model(device, args.variant)
+        count = sum(p.numel() for p in model.parameters())
+        assert count == 19_189_635 + (576 if args.variant == "bias" else 0)
         if args.checkpoint:
             load_weights(
                 model,
                 torch.load(args.checkpoint, weights_only=True, map_location="cpu"),
             )
         print(
-            "PluRel RT, 19,189,635 parameters"
+            f"PluRel RT, {count:,} parameters, variant={args.variant}"
             + ("; strict checkpoint loaded" if args.checkpoint else "")
         )
         return

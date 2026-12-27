@@ -10,6 +10,7 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 allow_ops_in_compiled_graph()
 flex_attention = torch.compile(flex_attention)
+VARIANTS = ("none", "bias", "graph", "temporal")
 
 
 class MaskedAttention(nn.Module):
@@ -24,7 +25,7 @@ class MaskedAttention(nn.Module):
         self.wv = nn.Linear(d_model, d_model, bias=False)
         self.wo = nn.Linear(d_model, d_model, bias=False)
 
-    def forward(self, x, block_mask):
+    def forward(self, x, block_mask, trig=None, coords=None):
         q = self.wq(x)
         k = self.wk(x)
         v = self.wv(x)
@@ -36,7 +37,25 @@ class MaskedAttention(nn.Module):
         q = self.q_norm(q)
         k = self.k_norm(k)
 
-        if isinstance(block_mask, torch.Tensor):
+        if trig is not None:
+            from .rotary import rotate
+
+            q, k = rotate(q, trig), rotate(k, trig)
+
+        if coords is not None:
+            from .rotary import graph_bias
+
+            bias = graph_bias(coords, self.bias_weights.float())
+            if isinstance(block_mask, torch.Tensor):
+                h = torch.arange(self.num_heads, device=q.device)[None, :, None, None]
+                b = torch.arange(q.size(0), device=q.device)[:, None, None, None]
+                pos = torch.arange(q.size(2), device=q.device)
+                scores = bias(0., b, h, pos[:, None], pos[None, :])
+                mask = scores.masked_fill(~block_mask[:, None], -torch.inf)
+                x = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            else:
+                x = flex_attention(q, k, v, block_mask=block_mask, score_mod=bias)
+        elif isinstance(block_mask, torch.Tensor):
             x = F.scaled_dot_product_attention(q, k, v, attn_mask=block_mask[:, None])
         elif block_mask is None:
             with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
@@ -79,9 +98,11 @@ class RelationalBlock(nn.Module):
         )
         self.ffn = FFN(d_model, d_ff)
 
-    def forward(self, x, block_masks):
-        for l in self.attn_types:
-            x = x + self.attns[l](self.norms[l](x), block_mask=block_masks[l])
+    def forward(self, x, block_masks, trig=None, coords=None):
+        for stage in self.attn_types:
+            x = x + self.attns[stage](
+                self.norms[stage](x), block_mask=block_masks[stage], trig=trig, coords=coords
+            )
         x = x + self.ffn(self.norms["ffn"](x))
         return x
 
@@ -112,8 +133,14 @@ class RelationalTransformer(nn.Module):
         d_text,
         num_heads,
         d_ff,
+        variant="none",
     ):
         super().__init__()
+        if variant not in VARIANTS:
+            raise ValueError(f"Unknown variant {variant}")
+        if variant in ("graph", "temporal") and d_model // num_heads < 8:
+            raise ValueError("Rotary variants require at least 8 dimensions per head")
+        self.variant = variant
 
         self.enc_dict = nn.ModuleDict(
             {
@@ -152,6 +179,13 @@ class RelationalTransformer(nn.Module):
         )
         self.norm_out = nn.RMSNorm(d_model)
         self.d_model = d_model
+        if variant != "none":
+            # Distinct keys make strict loading catch variant mixups in raw snapshots.
+            self.register_buffer(f"_variant_{variant}", torch.tensor(1, dtype=torch.uint8))
+        if variant == "bias":
+            for block in self.blocks:
+                for attn in block.attns.values():
+                    attn.bias_weights = nn.Parameter(torch.zeros(num_heads, 2))
 
     def forward(self, batch):
         node_idxs = batch["node_idxs"]
@@ -189,8 +223,8 @@ class RelationalTransformer(nn.Module):
         }
 
         # Make them contiguous for better kernel performance
-        for l in attn_masks:
-            attn_masks[l] = attn_masks[l].contiguous()
+        for stage in attn_masks:
+            attn_masks[stage] = attn_masks[stage].contiguous()
 
         # Convert to block masks
         make_block_mask = partial(
@@ -200,7 +234,7 @@ class RelationalTransformer(nn.Module):
             device=device,
         )
         block_masks = {
-            l: make_block_mask(attn_mask) for l, attn_mask in attn_masks.items()
+            stage: make_block_mask(attn_mask) for stage, attn_mask in attn_masks.items()
         }
 
         x = 0
@@ -221,8 +255,22 @@ class RelationalTransformer(nn.Module):
                 * ((batch["sem_types"] == i) & batch["masks"] & ~is_padding)[..., None]
             )
 
-        for i, block in enumerate(self.blocks):
-            x = block(x, block_masks)
+        trig = coords = None
+        if self.variant in ("graph", "bias"):
+            from .rotary import graph_coordinates, phases
+
+            graph = graph_coordinates(batch, kv_in_f2p)
+            if self.variant == "graph":
+                trig = phases(graph, x.dtype)
+            else:
+                coords = graph
+        elif self.variant == "temporal":
+            from .rotary import log_age, phases
+
+            trig = phases(log_age(batch), x.dtype)
+
+        for block in self.blocks:
+            x = block(x, block_masks, trig, coords)
 
         x = self.norm_out(x)
 

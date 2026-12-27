@@ -7,6 +7,7 @@ MATURIN ?= "$(VENV)/bin/maturin"
 CORPUS ?= global-quantile
 HOLDOUT ?= holdout-val
 CORPORA ?=
+VARIANT ?= none
 RUN ?= pilot
 SEED ?= 0
 DATA_SEED ?= 0
@@ -30,7 +31,7 @@ experiment = $(PYTHON) -m rt.experiment
 gpu_env = $(if $(strip $(GPU_IDS)),CUDA_VISIBLE_DEVICES="$(GPU_IDS)")
 train_command = $(if $(filter 1,$(GPUS)),$(experiment),$(PYTHON) -m torch.distributed.run --standalone --local-addr 127.0.0.1 --nproc-per-node "$(GPUS)" --module rt.experiment)
 data_command = $(PYTHON) -m rt.experiment_data
-run_args = --data-root "$(DATA)" --corpus "$(CORPUS)" --run "$(RUN)" --seed "$(SEED)" --data-seed "$(DATA_SEED)"
+run_args = --variant "$(VARIANT)" --data-root "$(DATA)" --corpus "$(CORPUS)" --run "$(RUN)" --seed "$(SEED)" --data-seed "$(DATA_SEED)"
 batch_args = --device "$(DEVICE)" --batch "$(BATCH)" --context "$(CONTEXT)" --width "$(WIDTH)"
 save_args = --save-every "$(SAVE_EVERY)" $(if $(strip $(SAVE_STEPS)),--save-steps "$(SAVE_STEPS)") $(if $(strip $(SAVE_DIR)),--save-dir "$(SAVE_DIR)")
 prepare_args = --data-root "$(DATA)" --device "$(EMBED_DEVICE)" --native-bin "$(NATIVE_BIN)" $(if $(MODEL_PATH),--model-path "$(MODEL_PATH)")
@@ -39,6 +40,7 @@ eval_args = --eval "$(EVAL)" --holdout "$(HOLDOUT)" $(if $(EVAL_BATCHES),--eval-
 .PHONY: help setup native download-relbench preprocess-relbench preprocess-synthetic train evaluate summarize check-model
 help:
 	@echo 'See EXPERIMENTS.md for setup, storage layout and example Slurm jobs.'
+	@echo '  VARIANT=none|bias|graph|temporal for train, evaluate, summarize, check-model'
 	@echo '  make setup native'
 	@echo '  make download-relbench EVAL=amazon'
 	@echo '  make preprocess-relbench EVAL=amazon'
@@ -75,4 +77,4 @@ summarize:
 	$(experiment) summarize $(run_args) $(eval_args) $(if $(CORPORA),--corpora "$(CORPORA)")
 
 check-model:
-	$(gpu_env) $(experiment) check-model --device "$(DEVICE)" $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")
+	$(gpu_env) $(experiment) check-model --variant "$(VARIANT)" --device "$(DEVICE)" $(if $(CHECKPOINT),--checkpoint "$(CHECKPOINT)")

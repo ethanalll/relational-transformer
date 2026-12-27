@@ -4,6 +4,29 @@ Every synthetic corpus is named directly by `CORPUS` (no `SUITE`/`ARM`/`SPLIT` i
 
 The default training configuration starts from a fresh seed, uses 7,629 updates with 128 contexts per batch and 1,024 cells per context, and records actual nonpadding tokens separately from context slots. For a cheaper first read, set `STEPS=1908` for every corpus, yielding about 250M context slots. Use the same steps, batch, context, data seed, and model seeds for every corpus in a comparison.
 
+## Masked attention variants
+
+Use `VARIANT` with Make or `--variant` with `python -m rt.experiment`. All four choices preserve RT's column, feature and neighbor masks and use the same sampler and caches. Choose a separate run name for each variant. Pass the same variant to training, resume, evaluation, summarization and checkpoint checks.
+
+| VARIANT | Behavior |
+|---|---|
+| `none` (default) | Original masked RT. Existing PluRel weight files load strictly. |
+| `bias` | Each stage and head learns two zero-initialized scalar coefficients on absolute differences of the graph coordinates below. Adds 576 parameters. |
+| `graph` | Target-relative hop count and final hop direction. Follow visible FK edges both ways through three hops. Depth 4 groups farther and disconnected rows. Direction is +1 toward a parent, −1 toward a child and 0 for ties, root or unreached rows. |
+| `temporal` | Log of one plus age in days relative to the focal row. Undated cells have zero phase. An undated focal row or a masked date disables rotation for that context. |
+
+Graph and temporal RoPE rotate the first eight dimensions per head after Q/K normalization, using four fixed planes in every stage. Graph uses frequencies 1 and 0.25 per coordinate. Temporal uses 1, 0.5, 0.25 and 0.125. Positions are computed once per batch. Graph coordinates reuse the existing pairwise FK mask, so the three graph traversals still have quadratic cost in context length. No variant expands key banks or changes values.
+
+```sh
+export VARIANT=graph CORPUS=global-quantile RUN=graph-pilot SEED=0
+make check-model DEVICE=cpu
+make train STEPS=1908 BATCH=128
+make evaluate EVAL=amazon BATCH=32
+make summarize EVAL=amazon
+```
+
+Use the same training budget, seeds and sampling settings for each arm. Weight files for nondefault variants carry a variant-specific buffer, so selecting the wrong variant fails even for a raw step checkpoint. Old evaluation files without a variant are interpreted as `none`.
+
 ## Shared storage layout
 
 Set `DATA` to the same absolute path in both repositories (defaults to `/local/eb/$USER/relrel-rt` when `/local/eb` exists, otherwise `~/scratch/relrel-rt`). Every stage has a fixed location.
